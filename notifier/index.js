@@ -151,6 +151,10 @@ function fallbackName(email) {
 }
 
 async function enrichCtx(ctx) {
+  // Format a copy for display: the caller's expense is often the very object
+  // it returned or is still using (createExpense hands its result to us and to
+  // its caller), and "2,120.25" in place of 2120.25 would corrupt it.
+  if (ctx.expense) ctx.expense = structuredClone(ctx.expense);
   // Always normalize, even on second call.
   ensureTotalAmount(ctx.expense);
   ensureSubmissionDate(ctx.expense);

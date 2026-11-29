@@ -71,6 +71,9 @@ app.use("/askmira-connection", askmira.connectionRouter);
 const masterExpenseRoute = require("./routes/masterExpense");
 app.use("/master-expense", masterExpenseRoute);
 
+// Filing expenses from the dashboard: the form and the Excel bulk upload.
+app.use("/expense-intake", require("./routes/expenseIntake"));
+
 const authRoute = require("./routes/auth");
 app.use("/auth", authRoute);
 
@@ -253,6 +256,27 @@ async function ensureSchema() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `);
+
+    // Receipts uploaded from the dashboard's expense form / bulk upload
+    // (routes/expenseIntake.js). The server's own record of who uploaded which
+    // file and its hash — a claim may only attach files its submitter uploaded,
+    // and duplicate checks never rely on a hash the browser reports.
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS expense_receipt_uploads (
+        blob_url TEXT PRIMARY KEY,
+        uploader_email TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes INT NOT NULL,
+        source_url TEXT,
+        expense_id TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await pool.query(
+      `CREATE INDEX IF NOT EXISTS idx_receipt_uploads_uploader ON expense_receipt_uploads (LOWER(uploader_email))`
+    );
 
     // Approval routing rules (per tenant) — conditions + action, priority-ordered.
     await pool.query(`

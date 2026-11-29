@@ -112,6 +112,16 @@ function rowToShape(row) {
   };
 }
 
+// Expense ids are millisecond timestamps (clients sort and display them). A bulk
+// upload files several claims inside one millisecond, so never hand out the same
+// one twice in this process.
+let lastExpenseId = 0;
+function nextExpenseId() {
+  const now = Date.now();
+  lastExpenseId = now > lastExpenseId ? now : lastExpenseId + 1;
+  return String(lastExpenseId);
+}
+
 /**
  * Write a new expense: its lines enriched, its total, its first history entry,
  * then tell the approver. The caller has already decided who submits it and who
@@ -127,7 +137,7 @@ async function createExpense(
   const totalAmount =
     enrichedData.reduce((sum, inv) => sum + Math.round((Number(inv.InvoiceAmount) || 0) * 100), 0) / 100;
 
-  const id = Date.now().toString();
+  const id = nextExpenseId();
   const submissionDate = new Date().toISOString();
 
   const enrichedPayload = {

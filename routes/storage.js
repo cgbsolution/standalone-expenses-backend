@@ -1,6 +1,7 @@
 const express = require("express");
 const pool = require("../dbClient");
 const access = require("../middleware/auth");
+const { signObject } = require("../utils/supabaseStorage");
 
 const router = express.Router();
 
@@ -31,6 +32,20 @@ async function receiptOwner(rawPath) {
     [rawPath],
   );
   return rows[0] || null;
+}
+
+// A receipt uploaded from the dashboard's expense form, before it is filed.
+async function uploadedBy(rawPath, email) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM expense_receipt_uploads WHERE blob_url = $1 AND LOWER(uploader_email) = LOWER($2) LIMIT 1`,
+      [rawPath, email],
+    );
+    return rows.length > 0;
+  } catch (err) {
+    if (err.code === "42P01") return false; // table not created yet
+    throw err;
+  }
 }
 
 // Supabase Storage signing. Receipts live in a PRIVATE bucket, so the DB stores
@@ -75,13 +90,6 @@ function parseStorageRef(raw) {
     return { bucket: DEFAULT_BUCKET, path: segments.slice(1).join("/") };
   }
   return { bucket: DEFAULT_BUCKET, path: segments.join("/") };
-}
-
-function encodePath(path) {
-  return path
-    .split("/")
-    .map((seg) => encodeURIComponent(seg))
-    .join("/");
 }
 
 /**
@@ -135,42 +143,22 @@ router.get("/sign", async (req, res) => {
       if (ref.bucket !== DEFAULT_BUCKET) return access.deny(res, "You can't open that file.");
     } else {
       const owner = await receiptOwner(raw);
-      if (!owner || !(await access.canViewExpense(req, owner))) {
+      if (owner) {
+        if (!(await access.canViewExpense(req, owner))) return access.deny(res, "You can't open that file.");
+      } else if (!(await uploadedBy(raw, req.auth.email))) {
+        // Not on any expense yet: only whoever uploaded it from the dashboard
+        // (routes/expenseIntake.js) may look at it while they fill the claim in.
         return access.deny(res, "You can't open that file.");
       }
     }
 
-    const signEndpoint = `${SUPABASE_URL}/storage/v1/object/sign/${encodeURIComponent(
-      ref.bucket
-    )}/${encodePath(ref.path)}`;
-
-    const signResp = await fetch(signEndpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${SERVICE_KEY}`,
-        apikey: SERVICE_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ expiresIn }),
-    });
-
-    const text = await signResp.text();
-    let body = null;
+    let url;
     try {
-      body = JSON.parse(text);
-    } catch {
-      /* non-JSON error body */
+      url = await signObject({ bucket: ref.bucket, path: ref.path, expiresIn });
+    } catch (err) {
+      console.warn("[storage/sign] supabase sign failed:", err.status, err.detail || err.message);
+      return res.status(err.status === 404 ? 404 : 502).json({ error: err.message || "Failed to sign URL" });
     }
-
-    if (!signResp.ok || !body?.signedURL) {
-      console.warn("[storage/sign] supabase sign failed:", signResp.status, text);
-      return res
-        .status(signResp.status === 404 ? 404 : 502)
-        .json({ error: body?.message || "Failed to sign URL" });
-    }
-
-    // signedURL is relative: "/object/sign/<bucket>/<path>?token=..."
-    const url = `${SUPABASE_URL}/storage/v1${body.signedURL}`;
     return res.json({ url, expiresIn });
   } catch (e) {
     console.error("[storage/sign] error:", e.message);
