@@ -387,4 +387,58 @@ describe("filing expenses from the dashboard", { skip: SKIP }, () => {
     assert.ok(r.data.errors.some((e) => e.field === "approver" && /No approver/.test(e.message)));
     assert.equal((await expensesOf("nomgr@acme.com")).length, 0);
   });
+
+  test("categories are the global set with the workspace's own rows over it, as in chat", async () => {
+    // The chatbot's global master-data tables (bot-backend-source pg_common / add_manual_other_category.py).
+    await db.query(`
+      CREATE TABLE expense_types (name TEXT PRIMARY KEY, normalized_name TEXT, requires_bill BOOLEAN,
+        excluded_from_auto_approve BOOLEAN, enabled BOOLEAN, manual_entry BOOLEAN NOT NULL DEFAULT FALSE);
+      CREATE TABLE gl_codes (expense_type TEXT, normalized_expense_type TEXT, corporate_gl_code TEXT);
+      CREATE TABLE synonyms (field TEXT, input_value TEXT, normalized_value TEXT);
+      INSERT INTO expense_types VALUES
+        ('Other', 'OTHER', false, true, true, true),
+        ('Business Promotion', 'BUSINESSPROMOTION', true, false, true, false),
+        ('Refreshment Expenses', 'REFRESHMENTEXPENSES', true, false, true, false),
+        ('Petrol Expenses', 'PETROLEXPENSES', true, false, true, false),
+        ('Retired Category', 'RETIREDCATEGORY', true, false, false, false);
+      INSERT INTO gl_codes VALUES ('Other', 'OTHER', NULL), ('Business Promotion', 'BUSINESSPROMOTION', '40203005'),
+        ('Refreshment Expenses', 'REFRESHMENTEXPENSES', '49999');
+      INSERT INTO synonyms VALUES ('expense_type', 'local bill', 'Other'), ('expense_type', 'Water Bill', 'Other'),
+        ('expense_type', 'other', 'Other'), ('expense_type', 'ghost', 'No Such Category'), ('vendor', 'ccd', 'Cafe Coffee Day');`);
+    try {
+      const acme = (await call("GET", "/expense-intake/options", T["emp@acme.com"])).data.categories;
+      assert.deepEqual(
+        acme.map((c) => c.name),
+        ["Business Promotion", "Refreshment Expenses", "Telephone Reimbursement", "Two Wheeler Conveyance", "Other"],
+        "global-only categories are added, the workspace's disabled Petrol hides the global one, the catch-all goes last",
+      );
+      const byName = Object.fromEntries(acme.map((c) => [c.name, c]));
+      assert.equal(byName.Other.manualEntry, true);
+      assert.equal(byName.Other.requiresBill, false);
+      assert.deepEqual(byName.Other.aliases, ["local bill", "water bill"]);
+      assert.equal(byName["Business Promotion"].glCode, "40203005", "inherited from the global GL codes");
+      assert.equal(byName["Refreshment Expenses"].glCode, "40001", "the workspace's own GL code wins");
+
+      // A workspace with no rows of its own gets the global set.
+      const beta = (await call("GET", "/expense-intake/options", T["emp@beta.com"])).data.categories;
+      assert.deepEqual(beta.map((c) => c.name), ["Business Promotion", "Petrol Expenses", "Refreshment Expenses", "Other"]);
+
+      // A local bill is filed under "Other", with or without a picture of it.
+      const r = await call("POST", "/expense-intake/submit", T["other@acme.com"], {
+        claims: [{ items: [{ date: "2026-11-20", category: "other", amount: 340, vendor: "Jal Board", description: "Office water bill" }] }],
+      });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      const row = (await expensesOf("other@acme.com")).find((x) => x.id === r.data.created[0].id);
+      assert.equal(row.data.ExpenseData[0].ExpenseType, "Other");
+      assert.equal(row.data.ExpenseData[0].ItemData.GLCode, "", "no GL code until finance assigns one, as in chat");
+      assert.equal(row.data.ExpenseTitle, "Other");
+
+      // Databases the bot's manual-entry migration hasn't reached yet still load.
+      await db.query(`ALTER TABLE expense_types DROP COLUMN manual_entry`);
+      const older = (await call("GET", "/expense-intake/options", T["emp@acme.com"])).data.categories;
+      assert.equal(older.find((c) => c.name === "Other").manualEntry, false);
+    } finally {
+      await db.query(`DROP TABLE IF EXISTS expense_types, gl_codes, synonyms`);
+    }
+  });
 });

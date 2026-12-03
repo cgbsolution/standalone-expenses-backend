@@ -96,46 +96,96 @@ async function loadSubmitter(email) {
 const normalize = (value) => String(value || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 const missingTable = (err) => err && err.code === "42P01";
 
-/**
- * The categories a person may file under: their tenant's enabled ones. A
- * tenant with no categories of its own uses the global set — the same
- * "inherit global" rule the chatbot applies.
- */
-async function loadCategories(tenant) {
-  const { rows } = await pool.query(
-    `SELECT name, normalized, requires_bill, enabled, gl_account
-       FROM expense_categories WHERE slug = $1 ORDER BY name ASC`,
-    [tenant],
-  );
-  if (rows.length) {
-    return rows
-      .filter((r) => r.enabled !== false)
-      .map((r) => ({
-        name: r.name,
-        normalized: r.normalized || normalize(r.name),
-        requiresBill: r.requires_bill !== false,
-        glCode: r.gl_account || "",
-      }));
-  }
+/** Rows of an optional master-data table; [] when the table doesn't exist. */
+async function optionalRows(sql, params) {
   try {
-    const { rows: global } = await pool.query(
-      `SELECT t.name, t.normalized_name, t.requires_bill,
-              (SELECT g.corporate_gl_code FROM gl_codes g
-                WHERE g.normalized_expense_type = t.normalized_name LIMIT 1) AS gl_code
-         FROM expense_types t
-        WHERE t.enabled IS NOT FALSE
-        ORDER BY t.name ASC`,
-    );
-    return global.map((r) => ({
-      name: r.name,
-      normalized: r.normalized_name || normalize(r.name),
-      requiresBill: r.requires_bill !== false,
-      glCode: r.gl_code || "",
-    }));
+    return (await pool.query(sql, params)).rows;
   } catch (err) {
     if (missingTable(err)) return [];
     throw err;
   }
+}
+
+/** The chatbot's match key for a category name (postgres_masterdata._et_key). */
+const categoryKey = (name) => String(name || "").trim().toLowerCase().replace(/\s*-\s*/g, "-");
+
+/**
+ * The categories a person may file under, resolved exactly as the chatbot
+ * does ("inherit global + override"): every global category, with the
+ * tenant's own rows replacing, adding or disabling categories by name. So a
+ * global category the tenant never copied — "Other", the manual-entry
+ * catch-all for local bills — is still offered, as it is in chat.
+ *
+ * `manualEntry` (no per-tenant column, so inherited from global) marks that
+ * catch-all; `aliases` are the bot's expense-type synonyms ("local bill",
+ * "water bill", …), used to read category names typed into a spreadsheet.
+ */
+async function loadCategories(tenant) {
+  // to_jsonb(t): manual_entry only exists once the bot's migration has run.
+  const [global, gl, own, synonyms] = await Promise.all([
+    optionalRows(
+      `SELECT t.name, t.normalized_name, t.requires_bill, t.enabled,
+              (to_jsonb(t) ->> 'manual_entry') = 'true' AS manual_entry
+         FROM expense_types t`,
+    ),
+    optionalRows(`SELECT expense_type, corporate_gl_code FROM gl_codes`),
+    pool.query(
+      `SELECT name, normalized, requires_bill, enabled, gl_account
+         FROM expense_categories WHERE slug = $1`,
+      [tenant],
+    ).then((r) => r.rows),
+    optionalRows(
+      `SELECT input_value, normalized_value FROM synonyms WHERE field = 'expense_type'`,
+    ),
+  ]);
+
+  const glByName = new Map();
+  for (const g of gl) {
+    const code = String(g.corporate_gl_code ?? "").trim();
+    if (g.expense_type && code) glByName.set(String(g.expense_type).trim().toUpperCase(), code);
+  }
+
+  const byKey = new Map();
+  for (const r of global) {
+    if (!r.name) continue;
+    byKey.set(categoryKey(r.name), {
+      name: r.name,
+      normalized: r.normalized_name || normalize(r.name),
+      requiresBill: r.requires_bill !== false,
+      glCode: glByName.get(String(r.name).trim().toUpperCase()) || "",
+      manualEntry: r.manual_entry === true,
+      enabled: r.enabled !== false,
+    });
+  }
+  for (const r of own) {
+    if (!r.name) continue;
+    const key = categoryKey(r.name);
+    const inherited = byKey.get(key);
+    byKey.set(key, {
+      name: r.name,
+      normalized: r.normalized || normalize(r.name),
+      requiresBill: r.requires_bill !== false,
+      glCode: r.gl_account || inherited?.glCode || "",
+      manualEntry: Boolean(inherited?.manualEntry),
+      enabled: r.enabled !== false,
+    });
+  }
+
+  const categories = [...byKey.values()]
+    .filter((c) => c.enabled)
+    .map(({ enabled, ...c }) => ({ ...c, aliases: [] }))
+    // The catch-all goes last, after the categories it catches what's left of.
+    .sort((a, b) => Number(a.manualEntry) - Number(b.manualEntry) || a.name.localeCompare(b.name));
+
+  const byName = new Map(categories.map((c) => [c.name.trim().toLowerCase(), c]));
+  for (const s of synonyms) {
+    const target = byName.get(String(s.normalized_value || "").trim().toLowerCase());
+    const alias = String(s.input_value || "").trim().toLowerCase();
+    if (target && alias && alias !== target.name.toLowerCase() && !target.aliases.includes(alias)) {
+      target.aliases.push(alias);
+    }
+  }
+  return categories;
 }
 
 /** Per-category limits for one grade: tenant rows over the global ones. */
